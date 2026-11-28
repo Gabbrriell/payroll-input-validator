@@ -1,0 +1,266 @@
+{
+  "id": "payrollvalidate1",
+  "name": "Payroll input validator",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "/data/payroll_changes.csv",
+        "options": {}
+      },
+      "name": "Read CSV file",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "name": "Parse CSV",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT employee_id, country, status, annual_salary::float AS annual_salary FROM employees",
+        "options": {}
+      },
+      "name": "Load employees",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgdemo0000000001",
+          "name": "Payroll DB (local demo)"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT country, version, to_char(effective_from, 'YYYY-MM-DD') AS effective_from, currency, cutoff_day, receipt_required_over::float AS receipt_required_over, salary_change_approval_pct::float AS salary_change_approval_pct FROM country_rules",
+        "options": {}
+      },
+      "name": "Load country rules",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        880,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgdemo0000000001",
+          "name": "Payroll DB (local demo)"
+        }
+      },
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Deterministic validation for payroll change requests.\n// Pure function: same inputs always give the same outputs. No AI, no network.\n// This file is unit tested on its own and also inlined into the n8n Code node\n// by scripts/build-workflow.js, so the tested logic and the running logic are the same code.\n\nconst MONEY_TYPES = ['salary_change', 'bonus', 'expense_reimbursement', 'allowance'];\nconst KNOWN_TYPES = [...MONEY_TYPES, 'unpaid_leave'];\nconst RETRO_LIMIT_DAYS = 60;\n\nfunction clean(v) {\n  return v === undefined || v === null ? '' : String(v).trim();\n}\n\n// Only accept amounts we can read without guessing.\n// \"1,200.50\" and \"€300\" are fine. \"85,50\" could be 85.50 or 8550 depending on locale, so it goes to review.\nfunction parseAmount(raw) {\n  const s = clean(raw).replace(/[€£$]|R\\$|GEL|EUR|GBP|BRL|USD/gi, '').replace(/\\s/g, '');\n  if (s === '') return { ok: false, reason: 'missing_amount' };\n  if (/^-?\\d+(\\.\\d+)?$/.test(s)) return { ok: true, value: Number(s) };\n  if (/^-?\\d{1,3}(,\\d{3})+(\\.\\d+)?$/.test(s)) return { ok: true, value: Number(s.replace(/,/g, '')) };\n  return { ok: false, reason: 'ambiguous_amount_format' };\n}\n\n// Only ISO dates (YYYY-MM-DD). \"05/06/2026\" is 5 June in the UK and May 6 in the US,\n// and guessing wrong means paying the wrong month, so it goes to review instead.\nfunction parseDate(raw) {\n  const s = clean(raw);\n  if (s === '') return { ok: false, reason: 'missing_effective_date' };\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  if (!m) return { ok: false, reason: 'ambiguous_date_format' };\n  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));\n  if (d.getUTCMonth() !== +m[2] - 1) return { ok: false, reason: 'invalid_date' };\n  return { ok: true, value: s, date: d };\n}\n\nfunction periodStart(period) {\n  const m = /^(\\d{4})-(\\d{2})$/.exec(clean(period));\n  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, 1)) : null;\n}\n\n// Rules are versioned with effective dates. Use the latest version that was in force\n// at the start of the payroll period, not whatever is newest today.\nfunction pickRules(rules, country, start) {\n  return rules\n    .filter(r => r.country === country && new Date(r.effective_from) <= start)\n    .sort((a, b) => new Date(b.effective_from) - new Date(a.effective_from))[0] || null;\n}\n\nfunction validateBatch(requests, employees, rules) {\n  const empById = new Map(employees.map(e => [clean(e.employee_id), e]));\n  const seen = new Map();\n\n  return requests.map((req, index) => {\n    const review = [];   // blocking issues: a human has to look before this reaches payroll\n    const approval = []; // valid but needs sign-off\n    const checks = [];   // every rule that ran, for the audit trail\n\n    const check = (rule, passed, reason, bucket = review) => {\n      checks.push({ rule, passed });\n      if (!passed) bucket.push(reason);\n      return passed;\n    };\n\n    const r = {\n      request_id: clean(req.request_id) || `row_${index + 1}`,\n      source: clean(req.source),\n      received_at: clean(req.received_at),\n      employee_id: clean(req.employee_id).toUpperCase(),\n      country: clean(req.country).toUpperCase(),\n      change_type: clean(req.change_type).toLowerCase().replace(/\\s+/g, '_'),\n      raw_amount: clean(req.amount),\n      currency: clean(req.currency).toUpperCase(),\n      raw_effective_date: clean(req.effective_date),\n      payroll_period: clean(req.payroll_period),\n      receipt_ref: clean(req.receipt_ref),\n    };\n\n    // R01 required fields\n    check('R01_required_fields', r.employee_id && r.change_type && r.payroll_period, 'missing_required_field');\n    check('R01_known_change_type', KNOWN_TYPES.includes(r.change_type), 'unknown_change_type');\n\n    // R02 employee exists and is active\n    const emp = empById.get(r.employee_id);\n    if (check('R02_employee_exists', !!emp, 'unknown_employee')) {\n      check('R02_employee_active', emp.status === 'active', 'employee_not_active');\n      // R03 country on the request matches the employment record\n      check('R03_country_matches', emp.country === r.country, 'country_mismatch');\n    }\n\n    // R04 versioned country rules for this payroll period\n    const start = periodStart(r.payroll_period);\n    check('R04_valid_period', !!start, 'invalid_payroll_period');\n    const rule = start ? pickRules(rules, r.country, start) : null;\n    if (start) check('R04_country_rules_found', !!rule, 'no_rules_for_country');\n\n    // R05 effective date\n    const date = parseDate(r.raw_effective_date);\n    check('R05_effective_date', date.ok, date.reason);\n    if (date.ok && start) {\n      const daysBack = (start - date.date) / 86400000;\n      check('R05_retro_limit', daysBack <= RETRO_LIMIT_DAYS, 'retro_change_over_60_days');\n    }\n\n    // R06 amount\n    const amount = parseAmount(r.raw_amount);\n    if (check('R06_amount_readable', amount.ok, amount.reason)) {\n      check('R06_amount_positive', amount.value > 0, 'non_positive_amount');\n    }\n\n    if (rule) {\n      // R07 currency matches the country's payroll currency (money changes only)\n      if (MONEY_TYPES.includes(r.change_type)) {\n        check('R07_currency_matches', r.currency === rule.currency, 'currency_mismatch');\n      }\n\n      // R08 submission cut-off for this period, using the rule version in force\n      const cutoff = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), Number(rule.cutoff_day), 23, 59, 59));\n      const received = new Date(r.received_at);\n      if (check('R08_received_at_valid', !isNaN(received), 'invalid_received_at')) {\n        check('R08_before_cutoff', received <= cutoff, 'received_after_cutoff');\n      }\n\n      // R09 receipts for expenses above the country threshold\n      if (r.change_type === 'expense_reimbursement' && amount.ok) {\n        const needsReceipt = amount.value > Number(rule.receipt_required_over);\n        check('R09_receipt_present', !needsReceipt || r.receipt_ref !== '', 'missing_receipt');\n      }\n\n      // R10 big salary changes need approval (valid, just not automatic)\n      if (r.change_type === 'salary_change' && amount.ok && emp) {\n        const pct = Math.abs(amount.value - Number(emp.annual_salary)) / Number(emp.annual_salary) * 100;\n        check('R10_salary_change_within_limit', pct <= Number(rule.salary_change_approval_pct),\n          `salary_change_${Math.round(pct)}pct_needs_approval`, approval);\n      }\n    }\n\n    // R11 duplicates inside the same batch: the first one is kept, later copies are flagged, never dropped\n    const key = [r.employee_id, r.change_type, amount.ok ? amount.value : r.raw_amount, r.payroll_period].join('|');\n    check('R11_not_duplicate', !seen.has(key), `duplicate_of_${seen.get(key)}`);\n    if (!seen.has(key)) seen.set(key, r.request_id);\n\n    const outcome = review.length ? 'needs_review' : approval.length ? 'needs_approval' : 'ready';\n\n    return {\n      ...r,\n      amount: amount.ok ? amount.value : null,\n      effective_date: date.ok ? date.value : null,\n      rules_version: rule ? `${rule.country}-v${rule.version}` : null,\n      outcome,\n      reasons: [...review, ...approval],\n      checks,\n    };\n  });\n}\n\nif (typeof module !== 'undefined' && module.exports) {\n  module.exports = { validateBatch, parseAmount, parseDate, pickRules };\n}\n\n// ---- n8n glue ----\nconst requests = $('Parse CSV').all().map(i => i.json);\nconst employees = $('Load employees').all().map(i => i.json);\nconst rules = $('Load country rules').all().map(i => i.json);\nconst runId = 'run_' + new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);\n\nreturn validateBatch(requests, employees, rules).map((r, i) => ({\n  json: { run_id: runId, ...r, raw_record: requests[i] },\n}));\n"
+      },
+      "name": "Validate (rules, no AI)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Packs the whole run into ONE SQL statement (data-modifying CTEs), so a run either\n// lands completely or not at all. No half-written payroll batches.\nconst rows = $input.all().map(i => i.json);\nconst runId = rows[0].run_id;\n\nconst audit = rows.map(r => ({\n  run_id: r.run_id, request_id: r.request_id, source: r.source, outcome: r.outcome,\n  reasons: r.reasons, checks: r.checks, raw_record: r.raw_record,\n}));\nconst ready = rows.filter(r => r.outcome === 'ready').map(r => ({\n  run_id: r.run_id, request_id: r.request_id, employee_id: r.employee_id, country: r.country,\n  change_type: r.change_type, amount: r.amount, currency: r.currency || null,\n  effective_date: r.effective_date, payroll_period: r.payroll_period, rules_version: r.rules_version,\n}));\nconst exceptions = rows.filter(r => r.outcome !== 'ready').map(r => ({\n  run_id: r.run_id, request_id: r.request_id, outcome: r.outcome, reasons: r.reasons,\n  employee_id: r.employee_id, country: r.country, change_type: r.change_type, raw_amount: r.raw_amount,\n  currency: r.currency, raw_effective_date: r.raw_effective_date, payroll_period: r.payroll_period,\n  rules_version: r.rules_version,\n}));\nconst summary = {\n  run_id: runId,\n  input_rows: $('Parse CSV').all().length,\n  ready: ready.length,\n  needs_review: rows.filter(r => r.outcome === 'needs_review').length,\n  needs_approval: rows.filter(r => r.outcome === 'needs_approval').length,\n};\n\nif (rows.length !== summary.input_rows) {\n  throw new Error(`Validation returned ${rows.length} rows for ${summary.input_rows} inputs`);\n}\n\nconst payload = JSON.stringify({ audit, ready, exceptions, summary });\nif (payload.includes('$payload$')) throw new Error('Payload contains the SQL quote tag, refusing to write');\n\nconst sql = `WITH p AS (SELECT $payload$${payload}$payload$::jsonb AS j),\naudit AS (\n  INSERT INTO audit_log (run_id, request_id, source, outcome, reasons, checks, raw_record)\n  SELECT x.run_id, x.request_id, x.source, x.outcome, ARRAY(SELECT jsonb_array_elements_text(x.reasons)), x.checks, x.raw_record\n  FROM p, jsonb_to_recordset(p.j->'audit') AS x(run_id text, request_id text, source text, outcome text, reasons jsonb, checks jsonb, raw_record jsonb)\n  RETURNING 1),\nready AS (\n  INSERT INTO payroll_ready (run_id, request_id, employee_id, country, change_type, amount, currency, effective_date, payroll_period, rules_version)\n  SELECT x.* FROM p, jsonb_to_recordset(p.j->'ready') AS x(run_id text, request_id text, employee_id text, country text, change_type text, amount numeric, currency text, effective_date date, payroll_period text, rules_version text)\n  RETURNING 1),\nexc AS (\n  INSERT INTO exception_queue (run_id, request_id, outcome, reasons, employee_id, country, change_type, raw_amount, currency, raw_effective_date, payroll_period, rules_version)\n  SELECT x.run_id, x.request_id, x.outcome, ARRAY(SELECT jsonb_array_elements_text(x.reasons)), x.employee_id, x.country, x.change_type, x.raw_amount, x.currency, x.raw_effective_date, x.payroll_period, x.rules_version\n  FROM p, jsonb_to_recordset(p.j->'exceptions') AS x(run_id text, request_id text, outcome text, reasons jsonb, employee_id text, country text, change_type text, raw_amount text, currency text, raw_effective_date text, payroll_period text, rules_version text)\n  RETURNING 1),\nsumm AS (\n  INSERT INTO run_summary (run_id, input_rows, ready, needs_review, needs_approval)\n  SELECT s.run_id, s.input_rows, s.ready, s.needs_review, s.needs_approval\n  FROM p, jsonb_to_record(p.j->'summary') AS s(run_id text, input_rows int, ready int, needs_review int, needs_approval int)\n  RETURNING 1)\nSELECT (SELECT count(*) FROM audit)::int AS audit_written,\n       (SELECT count(*) FROM ready)::int AS ready_written,\n       (SELECT count(*) FROM exc)::int   AS exceptions_written,\n       (SELECT count(*) FROM summ)::int  AS summary_written`;\n\nreturn [{ json: { ...summary, sql } }];\n"
+      },
+      "name": "Build atomic write",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "name": "Write run (one transaction)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgdemo0000000001",
+          "name": "Payroll DB (local demo)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=SELECT\n  (SELECT count(*) FROM audit_log       WHERE run_id = '{{ $('Build atomic write').first().json.run_id }}')::int AS audit_rows,\n  (SELECT count(*) FROM payroll_ready   WHERE run_id = '{{ $('Build atomic write').first().json.run_id }}')::int AS ready_rows,\n  (SELECT count(*) FROM exception_queue WHERE run_id = '{{ $('Build atomic write').first().json.run_id }}')::int AS exception_rows,\n  (SELECT count(*) FROM run_summary     WHERE run_id = '{{ $('Build atomic write').first().json.run_id }}')::int AS summary_rows,\n  (SELECT count(*) FROM payroll_ready r JOIN exception_queue e USING (run_id, request_id)\n     WHERE r.run_id = '{{ $('Build atomic write').first().json.run_id }}')::int AS overlap_rows",
+        "options": {}
+      },
+      "name": "Read back from DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1760,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "pgdemo0000000001",
+          "name": "Payroll DB (local demo)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-reads the database and checks nothing was dropped or double-counted.\n// If anything is off, the run fails loudly (hook an n8n Error Workflow here for Slack/email alerts).\nconst expected = $('Build atomic write').first().json;\nconst db = $input.first().json;\nconst problems = [];\n\nif (db.audit_rows !== expected.input_rows) problems.push(`audit_log has ${db.audit_rows} rows, expected ${expected.input_rows}`);\nif (db.ready_rows + db.exception_rows !== expected.input_rows) problems.push(`ready + exceptions = ${db.ready_rows + db.exception_rows}, expected ${expected.input_rows}`);\nif (db.ready_rows !== expected.ready) problems.push(`payroll_ready has ${db.ready_rows}, expected ${expected.ready}`);\nif (db.overlap_rows !== 0) problems.push(`${db.overlap_rows} requests are in both payroll_ready and exception_queue`);\nif (db.summary_rows !== 1) problems.push('run_summary missing');\n\nif (problems.length) throw new Error('Reconciliation failed for ' + expected.run_id + ': ' + problems.join('; '));\n\nreturn [{ json: {\n  run_id: expected.run_id,\n  status: 'reconciled',\n  input_rows: expected.input_rows,\n  ready: expected.ready,\n  needs_review: expected.needs_review,\n  needs_approval: expected.needs_approval,\n} }];\n"
+      },
+      "name": "Reconcile",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Read CSV file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read CSV file": {
+      "main": [
+        [
+          {
+            "node": "Parse CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse CSV": {
+      "main": [
+        [
+          {
+            "node": "Load employees",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load employees": {
+      "main": [
+        [
+          {
+            "node": "Load country rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load country rules": {
+      "main": [
+        [
+          {
+            "node": "Validate (rules, no AI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate (rules, no AI)": {
+      "main": [
+        [
+          {
+            "node": "Build atomic write",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build atomic write": {
+      "main": [
+        [
+          {
+            "node": "Write run (one transaction)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write run (one transaction)": {
+      "main": [
+        [
+          {
+            "node": "Read back from DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read back from DB": {
+      "main": [
+        [
+          {
+            "node": "Reconcile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": []
+}

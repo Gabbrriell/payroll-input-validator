@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: payroll
+      POSTGRES_PASSWORD: payroll
+      POSTGRES_DB: payroll
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro   # schema + seed data, runs on first start
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payroll -d payroll"]
+      interval: 3s
+      retries: 20
+
+  n8n:
+    image: n8nio/n8n:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      N8N_ENCRYPTION_KEY: local-demo-key-change-me
+      N8N_RESTRICT_FILE_ACCESS_TO: /data
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_SECURE_COOKIE: "false"
+    volumes:
+      - ./data:/data:ro
+      - ./n8n:/seed:ro
+      - n8n_data:/home/node/.n8n
+    ports:
+      - "5678:5678"
+    # Import the demo DB credential and the workflow, then start n8n
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - n8n import:credentials --input=/seed/credentials.json && n8n import:workflow --input=/seed/workflow.json && exec n8n start
+
+volumes:
+  pg_data:
+  n8n_data:

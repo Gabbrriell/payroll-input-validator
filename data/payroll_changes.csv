@@ -1,0 +1,21 @@
+request_id,source,received_at,employee_id,country,change_type,amount,currency,effective_date,payroll_period,receipt_ref,notes
+REQ-001,zendesk,2026-12-02T09:14:00Z,E1001,GB,bonus,"1,500.00",GBP,2026-12-01,2026-12,,Q4 performance bonus
+REQ-002,payroll_platform,2026-12-03T11:02:00Z,E1003,DE,salary_change,73000,EUR,2026-12-01,2026-12,,Annual salary review
+REQ-003,email,2026-12-04T16:40:00Z,E1005,PT,expense_reimbursement,€85.50,EUR,2026-11-28,2026-12,RCPT-5531,Client dinner
+REQ-004,zendesk,2026-12-05T08:20:00Z,E1002,GB,salary_change,82000,GBP,2026-12-01,2026-12,,Promotion to team lead
+REQ-005,email,2026-12-05T10:05:00Z,E1009,GB,expense_reimbursement,240,GBP,2026-11-30,2026-12,,Train tickets for onsite (receipt mentioned in email but not attached)
+REQ-006,email,2026-12-06T13:00:00Z,E9999,GB,bonus,500,GBP,2026-12-01,2026-12,,Referral bonus
+REQ-007,payroll_platform,2026-12-06T14:30:00Z,E1006,PT,allowance,150,EUR,2026-12-01,2026-12,,Remote work allowance
+REQ-008,zendesk,2026-12-07T09:45:00Z,E1001,DE,allowance,100,EUR,2026-12-01,2026-12,,Coworking allowance
+REQ-009,email,2026-12-08T12:10:00Z,E1009,GB,bonus,300,EUR,2026-12-01,2026-12,,Spot bonus
+REQ-010,email,2026-12-08T15:00:00Z,E1004,DE,allowance,120,EUR,05/12/2026,2026-12,,Internet allowance
+REQ-011,zendesk,2026-12-14T10:00:00Z,E1004,DE,bonus,400,EUR,2026-12-01,2026-12,,Year end bonus
+REQ-012,email,2026-12-09T09:00:00Z,E1001,GB,bonus,1500,GBP,2026-12-01,2026-12,,Q4 bonus (resent by manager)
+REQ-013,payroll_platform,2026-12-09T11:30:00Z,E1007,BR,allowance,800,BRL,,2026-12,,Meal allowance
+REQ-014,zendesk,2026-12-03T17:20:00Z,E1008,GE,allowance,-200,GEL,2026-12-01,2026-12,,Equipment allowance
+REQ-015,payroll_platform,2026-12-04T08:00:00Z,E1008,GE,unpaid_leave,3,,2026-12-15,2026-12,,3 days unpaid leave
+REQ-016,email,2026-12-05T09:30:00Z,E1003,DE,salary_change,70000,EUR,2026-08-01,2026-12,,Backdated raise agreed in summer
+REQ-017,payroll_platform,2026-12-02T10:00:00Z,E1007,BR,bonus,R$ 2500,BRL,2026-12-01,2026-12,,Sales bonus
+REQ-018,zendesk,2026-12-03T12:00:00Z,E1005,PT,expense_reimbursement,"85,50",EUR,2026-12-01,2026-12,RCPT-5540,Team lunch
+REQ-019,email,2026-12-04T09:00:00Z,e1009 ,gb, Bonus ,200,gbp,2026-12-01,2026-12,,Peer recognition bonus
+REQ-020,payroll_platform,2026-12-10T18:00:00Z,E1007,BR,allowance,500,BRL,2026-12-01,2026-12,,Transport allowance

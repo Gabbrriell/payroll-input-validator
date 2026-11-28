@@ -1,0 +1,11 @@
+{
+  "name": "payroll-input-validator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "n8n + Postgres workflow that turns messy payroll change requests into validated, payroll-ready data with an exception queue and audit trail",
+  "scripts": {
+    "test": "node --test test/validate.test.js",
+    "build": "node scripts/build-workflow.js"
+  },
+  "license": "MIT"
+}
